@@ -1,32 +1,46 @@
 'use client';
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import {
   ArrowLeft,
   CheckCircle2,
   Copy,
-  Download,
+  ExternalLink,
   EyeOff,
-  FileAudio,
   Globe,
   KeyRound,
+  Link2,
   Lock,
   Mic,
   Pencil,
   Radio,
   Save,
   Trash2,
-  UploadCloud,
 } from 'lucide-react';
 import {
   buildWhatsAppCaption,
   DEFAULT_WA_CHANNEL_URL,
   EpisodeDTO,
   formatDuration,
-  formatMB,
   SEASON_NAMES,
 } from '@/lib/constants';
+
+function parseDurationInput(text: string): number {
+  const clean = text.trim();
+  if (!clean) return 0;
+  if (clean.includes(':')) {
+    const parts = clean.split(':').map(Number);
+    if (parts.length === 2 && parts.every(Number.isFinite)) {
+      return Math.max(0, parts[0] * 60 + parts[1]);
+    }
+    if (parts.length === 3 && parts.every(Number.isFinite)) {
+      return Math.max(0, parts[0] * 3600 + parts[1] * 60 + parts[2]);
+    }
+  }
+  const mins = Number(clean);
+  return Number.isFinite(mins) ? Math.max(0, mins * 60) : 0;
+}
 
 export default function AdminPage() {
   const [authChecked, setAuthChecked] = useState(false);
@@ -39,17 +53,17 @@ export default function AdminPage() {
   const [waDraft, setWaDraft] = useState(DEFAULT_WA_CHANNEL_URL);
   const [showSettings, setShowSettings] = useState(false);
 
-  // Upload / Edit Form
+  // Episode URL Form
   const [editId, setEditId] = useState('');
+  const [audioUrl, setAudioUrl] = useState('');
   const [season, setSeason] = useState('T1');
   const [chapterNumber, setChapterNumber] = useState(1);
   const [title, setTitle] = useState('');
   const [airDate, setAirDate] = useState('2026-12-12');
   const [status, setStatus] = useState('publicado');
   const [synopsis, setSynopsis] = useState('');
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [durationText, setDurationText] = useState('');
   const [detectedDuration, setDetectedDuration] = useState(0);
-  const [previewUrl, setPreviewUrl] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
   // Filters & Delete confirm
@@ -57,8 +71,6 @@ export default function AdminPage() {
   const [filterStatus, setFilterStatus] = useState('all');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
-
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
@@ -123,69 +135,57 @@ export default function AdminPage() {
     setAuthenticated(false);
   };
 
-  const handleFilePick = (file: File | null) => {
-    if (!file) return;
-    if (previewUrl) URL.revokeObjectURL(previewUrl);
-    const url = URL.createObjectURL(file);
-    setSelectedFile(file);
-    setPreviewUrl(url);
-    if (!title.trim()) {
-      setTitle(file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim());
-    }
-    const probe = new Audio();
-    probe.preload = 'metadata';
-    probe.onloadedmetadata = () => {
-      if (Number.isFinite(probe.duration)) setDetectedDuration(probe.duration);
-    };
-    probe.src = url;
-  };
-
   const resetForm = () => {
     setEditId('');
+    setAudioUrl('');
     setTitle('');
     setAirDate('2026-12-12');
     setStatus('publicado');
     setSynopsis('');
-    setSelectedFile(null);
+    setDurationText('');
     setDetectedDuration(0);
-    if (previewUrl) URL.revokeObjectURL(previewUrl);
-    setPreviewUrl('');
-    if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanUrl = audioUrl.trim();
+    if (!/^https?:\/\/.+/i.test(cleanUrl)) {
+      showToast('Ingresa una URL válida de audio que comience con https:// o http://');
+      return;
+    }
     if (!title.trim()) {
       showToast('Escribe un título para el capítulo.');
       return;
     }
-    if (!editId && !selectedFile) {
-      showToast('Selecciona o arrastra un archivo de audio antes de guardar.');
-      return;
-    }
+
+    const finalDuration = durationText.trim()
+      ? parseDurationInput(durationText)
+      : detectedDuration;
 
     setSubmitting(true);
     try {
-      const fd = new FormData();
-      fd.append('season', season);
-      fd.append('chapterNumber', String(chapterNumber));
-      fd.append('title', title.trim());
-      fd.append('airDate', airDate);
-      fd.append('status', status);
-      fd.append('synopsis', synopsis.trim());
-      fd.append('durationSec', String(detectedDuration));
-      if (selectedFile) fd.append('audio', selectedFile);
+      const payload = {
+        audioUrl: cleanUrl,
+        season,
+        chapterNumber,
+        title: title.trim(),
+        airDate,
+        status,
+        synopsis: synopsis.trim(),
+        durationSec: finalDuration,
+      };
 
       const res = await fetch(editId ? `/api/episodes/${editId}` : '/api/episodes', {
         method: editId ? 'PATCH' : 'POST',
-        body: fd,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
       });
 
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         showToast(err.error || 'Error guardando el capítulo.');
       } else {
-        showToast(editId ? 'Capítulo actualizado.' : 'Capítulo subido y guardado en la nube.');
+        showToast(editId ? 'Capítulo actualizado.' : 'Capítulo guardado y enlazado correctamente.');
         resetForm();
         await loadAdminData();
       }
@@ -242,7 +242,7 @@ export default function AdminPage() {
   );
 
   const totalSec = episodes.reduce((a, b) => a + (b.durationSec || 0), 0);
-  const totalBytes = episodes.reduce((a, b) => a + (b.fileSize || 0), 0);
+  const validPreviewUrl = /^https?:\/\/.+/i.test(audioUrl.trim()) ? audioUrl.trim() : '';
 
   if (!authChecked) {
     return (
@@ -306,7 +306,7 @@ export default function AdminPage() {
             </div>
             <div>
               <h1 className="font-serif text-lg font-bold text-marfil">Once Nombres · Admin</h1>
-              <p className="text-[11px] text-ambar-300">Cabina de Carga de Audios</p>
+              <p className="text-[11px] text-ambar-300">Gestión de Capítulos por URL Externa</p>
             </div>
           </div>
           <div className="flex items-center gap-2">
@@ -339,13 +339,13 @@ export default function AdminPage() {
 
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-8 space-y-8">
         {/* KPIs */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div className="rounded-2xl bg-studio-900 border border-studio-700 p-4">
-            <p className="text-[11px] uppercase tracking-wider text-stone-400">Total de audios</p>
+            <p className="text-[11px] uppercase tracking-wider text-stone-400">Total de capítulos</p>
             <p className="font-serif text-2xl font-bold text-marfil mt-1">{episodes.length}</p>
           </div>
           <div className="rounded-2xl bg-studio-900 border border-studio-700 p-4">
-            <p className="text-[11px] uppercase tracking-wider text-stone-400">Publicados</p>
+            <p className="text-[11px] uppercase tracking-wider text-stone-400">Publicados en portal</p>
             <p className="font-serif text-2xl font-bold text-whatsapp-400 mt-1">
               {episodes.filter(e => e.status === 'publicado').length}
             </p>
@@ -354,19 +354,15 @@ export default function AdminPage() {
             <p className="text-[11px] uppercase tracking-wider text-stone-400">Duración acumulada</p>
             <p className="font-serif text-2xl font-bold text-ambar-300 mt-1">{formatDuration(totalSec)}</p>
           </div>
-          <div className="rounded-2xl bg-studio-900 border border-studio-700 p-4">
-            <p className="text-[11px] uppercase tracking-wider text-stone-400">Almacenamiento nube</p>
-            <p className="font-serif text-2xl font-bold text-marfil mt-1">{formatMB(totalBytes)}</p>
-          </div>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Upload Form */}
+          {/* Episode Form */}
           <form onSubmit={handleSubmit} className="lg:col-span-5 rounded-3xl bg-studio-900 border border-studio-700 p-6 space-y-4">
             <div className="flex items-center justify-between">
               <h2 className="font-serif text-xl font-bold text-marfil flex items-center gap-2">
-                <UploadCloud className="w-5 h-5 text-ambar-400" />
-                <span>{editId ? `Editando Capítulo ${chapterNumber}` : 'Cargar nuevo capítulo'}</span>
+                <Link2 className="w-5 h-5 text-ambar-400" />
+                <span>{editId ? `Editando Capítulo ${chapterNumber}` : 'Registrar capítulo por URL'}</span>
               </h2>
               {editId && (
                 <button type="button" onClick={resetForm} className="text-xs text-stone-400 hover:text-ambar-300 underline">
@@ -375,37 +371,42 @@ export default function AdminPage() {
               )}
             </div>
 
-            <div
-              onClick={() => fileInputRef.current?.click()}
-              onDragOver={e => e.preventDefault()}
-              onDrop={e => {
-                e.preventDefault();
-                if (e.dataTransfer.files?.[0]) handleFilePick(e.dataTransfer.files[0]);
-              }}
-              className="rounded-2xl border-2 border-dashed border-studio-600 hover:border-ambar-400 bg-studio-950/70 p-5 text-center transition cursor-pointer space-y-2"
-            >
+            <div className="space-y-1.5">
+              <label className="text-xs font-semibold text-stone-300">URL directa del archivo de audio (MP3, M4A, OGG, WAV)</label>
               <input
-                ref={fileInputRef}
-                type="file"
-                accept="audio/*,.mp3,.m4a,.wav,.ogg,.aac,.opus"
-                className="hidden"
-                onChange={e => handleFilePick(e.target.files?.[0] || null)}
+                type="url"
+                required
+                value={audioUrl}
+                onChange={e => setAudioUrl(e.target.value)}
+                placeholder="https://tu-servidor.com/audios/once-nombres-cap01.mp3"
+                className="w-full bg-studio-950 border border-studio-700 rounded-xl px-3 py-2.5 text-xs text-marfil focus:outline-none focus:border-ambar-400"
               />
-              <div className="w-11 h-11 rounded-full bg-ambar-500/15 text-ambar-300 flex items-center justify-center mx-auto">
-                <FileAudio className="w-5 h-5" />
-              </div>
-              <p className="text-sm font-semibold text-marfil">
-                {selectedFile ? selectedFile.name : 'Arrastra tu audio aquí o haz clic para seleccionar'}
-              </p>
               <p className="text-[11px] text-stone-400">
-                MP3, M4A, WAV, OGG u OPUS · Almacenamiento en Vercel Blob
+                Pega el enlace directo al archivo alojado en tu servidor (Cloudflare R2, S3, Archive.org, cPanel, etc.).
               </p>
-              {previewUrl && (
-                <div onClick={e => e.stopPropagation()} className="pt-2 space-y-1">
-                  <p className="text-[11px] text-whatsapp-400 font-mono">
-                    {formatDuration(detectedDuration)} · {selectedFile ? formatMB(selectedFile.size) : ''}
-                  </p>
-                  <audio controls src={previewUrl} className="w-full h-9" />
+
+              {validPreviewUrl && (
+                <div className="mt-2 rounded-xl bg-studio-950 border border-studio-700 p-3 space-y-2">
+                  <div className="flex items-center justify-between text-[11px] text-stone-400">
+                    <span>Vista previa del audio</span>
+                    <span className="font-mono text-whatsapp-400">
+                      {detectedDuration > 0 ? formatDuration(detectedDuration) : 'Detectando duración...'}
+                    </span>
+                  </div>
+                  <audio
+                    key={validPreviewUrl}
+                    controls
+                    preload="metadata"
+                    src={validPreviewUrl}
+                    onLoadedMetadata={e => {
+                      const d = e.currentTarget.duration;
+                      if (Number.isFinite(d) && d > 0) {
+                        setDetectedDuration(d);
+                        if (!durationText.trim()) setDurationText(formatDuration(d));
+                      }
+                    }}
+                    className="w-full h-9"
+                  />
                 </div>
               )}
             </div>
@@ -447,14 +448,24 @@ export default function AdminPage() {
               />
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-3 gap-2.5">
               <div className="space-y-1">
-                <label className="text-xs font-semibold text-stone-300">Fecha (5:00 PM GT)</label>
+                <label className="text-xs font-semibold text-stone-300">Fecha (5 PM)</label>
                 <input
                   type="date"
                   value={airDate}
                   onChange={e => setAirDate(e.target.value)}
-                  className="w-full bg-studio-950 border border-studio-700 rounded-xl px-3 py-2 text-xs text-marfil"
+                  className="w-full bg-studio-950 border border-studio-700 rounded-xl px-2.5 py-2 text-xs text-marfil"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs font-semibold text-stone-300">Duración</label>
+                <input
+                  type="text"
+                  value={durationText}
+                  onChange={e => setDurationText(e.target.value)}
+                  placeholder="30:00"
+                  className="w-full bg-studio-950 border border-studio-700 rounded-xl px-2.5 py-2 text-xs font-mono text-marfil"
                 />
               </div>
               <div className="space-y-1">
@@ -462,7 +473,7 @@ export default function AdminPage() {
                 <select
                   value={status}
                   onChange={e => setStatus(e.target.value)}
-                  className="w-full bg-studio-950 border border-studio-700 rounded-xl px-3 py-2 text-xs text-marfil"
+                  className="w-full bg-studio-950 border border-studio-700 rounded-xl px-2 py-2 text-xs text-marfil"
                 >
                   <option value="publicado">Publicado</option>
                   <option value="programado">Programado</option>
@@ -488,7 +499,7 @@ export default function AdminPage() {
               className="w-full py-3 rounded-2xl bg-gradient-to-r from-carmesi-500 to-ambar-500 hover:from-carmesi-600 hover:to-ambar-600 text-white font-bold text-sm transition flex items-center justify-center gap-2 disabled:opacity-60"
             >
               <Save className="w-4 h-4" />
-              <span>{submitting ? 'Subiendo audio...' : editId ? 'Actualizar capítulo' : 'Subir y guardar capítulo'}</span>
+              <span>{submitting ? 'Guardando...' : editId ? 'Actualizar capítulo' : 'Guardar capítulo'}</span>
             </button>
           </form>
 
@@ -497,7 +508,7 @@ export default function AdminPage() {
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <h2 className="font-serif text-xl font-bold text-marfil flex items-center gap-2">
                 <Mic className="w-5 h-5 text-ambar-400" />
-                <span>Biblioteca en la nube</span>
+                <span>Capítulos registrados</span>
               </h2>
               <div className="flex gap-2">
                 <select
@@ -525,7 +536,7 @@ export default function AdminPage() {
 
             {filtered.length === 0 ? (
               <div className="rounded-2xl bg-studio-950/60 border border-dashed border-studio-700 p-8 text-center text-xs text-stone-400">
-                Aún no hay capítulos en esta vista. Sube el primero desde el formulario.
+                Aún no hay capítulos en esta vista. Pega la URL de tu primer audio en el formulario.
               </div>
             ) : (
               <div className="space-y-3">
@@ -540,13 +551,16 @@ export default function AdminPage() {
                           {SEASON_NAMES[ep.season] || ep.season}
                         </span>
                         <span className="text-[11px] text-stone-400 font-mono">
-                          {ep.airDate} · {formatDuration(ep.durationSec)} · {formatMB(ep.fileSize)}
+                          {ep.airDate} · {formatDuration(ep.durationSec)}
                         </span>
                       </div>
                       <h3 className="font-serif text-base font-bold text-marfil">
                         Cap. {ep.chapterNumber}: {ep.title}
                       </h3>
                       {ep.synopsis && <p className="text-xs text-stone-400">{ep.synopsis}</p>}
+                      <p className="text-[11px] text-stone-500 truncate" title={ep.audioUrl}>
+                        URL: {ep.audioUrl}
+                      </p>
                     </div>
 
                     <audio controls preload="metadata" src={ep.audioUrl} className="w-full h-9" />
@@ -573,16 +587,18 @@ export default function AdminPage() {
                       </button>
                       <a
                         href={ep.audioUrl}
-                        download={ep.fileName}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         className="px-2.5 py-1.5 rounded-lg bg-studio-800 hover:bg-studio-700 border border-studio-600 text-[11px] font-semibold text-stone-200 flex items-center gap-1"
                       >
-                        <Download className="w-3.5 h-3.5 text-ambar-300" />
-                        <span>Descargar</span>
+                        <ExternalLink className="w-3.5 h-3.5 text-ambar-300" />
+                        <span>Abrir URL</span>
                       </a>
                       <button
                         type="button"
                         onClick={() => {
                           setEditId(ep.id);
+                          setAudioUrl(ep.audioUrl);
                           setSeason(ep.season);
                           setChapterNumber(ep.chapterNumber);
                           setTitle(ep.title);
@@ -590,6 +606,7 @@ export default function AdminPage() {
                           setStatus(ep.status);
                           setSynopsis(ep.synopsis);
                           setDetectedDuration(ep.durationSec);
+                          setDurationText(ep.durationSec > 0 ? formatDuration(ep.durationSec) : '');
                           window.scrollTo({ top: 0, behavior: 'smooth' });
                         }}
                         className="px-2.5 py-1.5 rounded-lg bg-studio-800 hover:bg-studio-700 border border-studio-600 text-[11px] font-semibold text-stone-200 flex items-center gap-1"

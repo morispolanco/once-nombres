@@ -1,11 +1,23 @@
 import { NextResponse } from 'next/server';
-import { put } from '@vercel/blob';
-import path from 'path';
-import { mkdir, writeFile } from 'fs/promises';
 import { prisma } from '@/lib/prisma';
 import { isAdminAuthenticated } from '@/lib/auth';
+import { isEpisodeReleasedForPublic } from '@/lib/constants';
 
 export const runtime = 'nodejs';
+
+function isValidAudioUrl(url: string): boolean {
+  return /^https?:\/\/.+/i.test(url);
+}
+
+function extractFileNameFromUrl(url: string): string {
+  try {
+    const pathname = new URL(url).pathname;
+    const base = pathname.split('/').filter(Boolean).pop();
+    return base ? decodeURIComponent(base) : 'capitulo.mp3';
+  } catch {
+    return 'capitulo.mp3';
+  }
+}
 
 export async function GET(request: Request) {
   try {
@@ -13,10 +25,16 @@ export async function GET(request: Request) {
     const includeAll = searchParams.get('all') === '1';
     const isAdmin = includeAll ? await isAdminAuthenticated() : false;
 
-    const episodes = await prisma.episode.findMany({
-      where: isAdmin ? undefined : { status: 'publicado' },
+    const rows = await prisma.episode.findMany({
+      where: isAdmin ? undefined : { status: { in: ['publicado', 'programado'] } },
       orderBy: [{ season: 'asc' }, { chapterNumber: 'asc' }],
     });
+
+    const nowMs = Date.now();
+    const episodes = isAdmin
+      ? rows
+      : rows.filter(ep => isEpisodeReleasedForPublic(ep, nowMs));
+
     return NextResponse.json({ episodes });
   } catch (err) {
     console.error('GET /api/episodes error:', err);
@@ -30,66 +48,42 @@ export async function POST(request: Request) {
   }
 
   try {
-    const formData = await request.formData();
-    const file = formData.get('audio') as File | null;
-    const season = String(formData.get('season') || 'T1');
-    const chapterNumber = Math.max(1, Number(formData.get('chapterNumber') || 1));
-    const title = String(formData.get('title') || '').trim();
-    const airDate = String(formData.get('airDate') || '2026-12-12');
-    const status = String(formData.get('status') || 'publicado');
-    const synopsis = String(formData.get('synopsis') || '').trim();
-    const durationSec = Math.max(0, Number(formData.get('durationSec') || 0));
+    const body = await request.json();
+    const title = String(body.title || '').trim();
+    const audioUrl = String(body.audioUrl || '').trim();
 
     if (!title) {
       return NextResponse.json({ error: 'El título es obligatorio.' }, { status: 400 });
     }
-    if (!file || file.size === 0) {
-      return NextResponse.json({ error: 'Debes adjuntar un archivo de audio.' }, { status: 400 });
+    if (!isValidAudioUrl(audioUrl)) {
+      return NextResponse.json(
+        { error: 'Ingresa una URL válida de audio que comience con https:// o http://.' },
+        { status: 400 }
+      );
     }
 
-    const safeExt = (path.extname(file.name) || '.mp3').toLowerCase();
-    const cleanName = `once-nombres/${season}-cap${String(chapterNumber).padStart(2, '0')}-${Date.now()}${safeExt}`;
-    let audioUrl = '';
-    let blobPathname: string | null = null;
-
-    if (process.env.BLOB_READ_WRITE_TOKEN) {
-      const blob = await put(cleanName, file, {
-        access: 'public',
-        contentType: file.type || 'audio/mpeg',
-      });
-      audioUrl = blob.url;
-      blobPathname = blob.pathname;
-    } else {
-      // Local dev fallback when BLOB_READ_WRITE_TOKEN is not configured
-      const uploadsDir = path.join(process.cwd(), 'public', 'uploads');
-      await mkdir(uploadsDir, { recursive: true });
-      const localFile = `${season}-cap${String(chapterNumber).padStart(2, '0')}-${Date.now()}${safeExt}`;
-      const buf = Buffer.from(await file.arrayBuffer());
-      await writeFile(path.join(uploadsDir, localFile), buf);
-      audioUrl = `/uploads/${localFile}`;
-      blobPathname = localFile;
-    }
+    const fileName = String(body.fileName || '').trim() || extractFileNameFromUrl(audioUrl);
 
     const episode = await prisma.episode.create({
       data: {
-        season,
-        chapterNumber,
+        season: String(body.season || 'T1'),
+        chapterNumber: Math.max(1, Number(body.chapterNumber || 1)),
         title,
-        airDate,
-        status,
-        synopsis,
-        fileName: file.name,
-        mimeType: file.type || 'audio/mpeg',
-        fileSize: file.size,
-        durationSec,
+        airDate: String(body.airDate || '2026-12-12'),
+        status: String(body.status || 'publicado'),
+        synopsis: String(body.synopsis || '').trim(),
+        fileName,
+        mimeType: String(body.mimeType || 'audio/mpeg'),
+        fileSize: Math.max(0, Number(body.fileSize || 0)),
+        durationSec: Math.max(0, Number(body.durationSec || 0)),
         audioUrl,
-        blobPathname,
+        blobPathname: null,
       },
     });
 
     return NextResponse.json({ episode }, { status: 201 });
   } catch (err) {
     console.error('POST /api/episodes error:', err);
-    return NextResponse.json({ error: 'No se pudo subir el capítulo.' }, { status: 500 });
+    return NextResponse.json({ error: 'No se pudo guardar el capítulo.' }, { status: 500 });
   }
 }
